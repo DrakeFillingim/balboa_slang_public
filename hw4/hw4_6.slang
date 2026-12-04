@@ -63,6 +63,15 @@ ClosestPoint closest_point_triangle(
     return {q, float3(1.0 - wb - wc, wb, wc)};
 }
 
+float sphere(float3 p, float4 cr)
+{
+    return length(p - cr.xyz) - cr.w;
+}
+
+float plane(float3 p, float4 n)
+{
+    return dot(p, n.xyz) - n.w;
+}
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -85,5 +94,89 @@ void detect_collision(uint tid : SV_DispatchThreadID,
     if (tid >= num_particles) {
         return;
     }
-    // TODO: HW 4.6. Your code below.
+
+    float min_contact = float.maxValue;
+    float4 min_contact_plane = float4(0, 0, 0, 0);
+
+    for (int i = 0; i < num_spheres; i++)
+    {
+        float d = sphere(positions[tid], spheres[i]);
+        if (d < min_contact)
+        {
+            min_contact = d;
+            float3 n = normalize(positions[tid] - spheres[i].xyz);
+            min_contact_plane = float4(n, dot(n, spheres[i].xyz) + spheres[i].w);
+        }
+    }
+
+    for (int i = 0; i < num_planes; i++)
+    {
+        float d = plane(positions[tid], planes[i]);
+        if (d < min_contact)
+        {
+            min_contact = d;
+            min_contact_plane = float4(planes[i]);
+        }
+    }
+
+    float udist = contact_margin + collision_distance;
+    float3 min_pos = float3(0, 0, 0);
+    float3 min_ng = float3(0, 0, 0);
+    bool found = false;
+    int index = 0;
+    while (index < num_bvh_nodes)
+    {
+        BVHNode cur = bvh_nodes[index];
+        if (point_aabb_distance(positions[tid], cur.bbox_min, cur.bbox_max) < udist)
+        {
+            if (cur.is_leaf)
+            {
+                for (int i = cur.triangle_begin; i < cur.triangle_end; i++)
+                {
+                    uint3 tri = mesh_triangles[i];
+                    float3 a = mesh_vertices[tri.x];
+                    float3 b = mesh_vertices[tri.y];
+                    float3 c = mesh_vertices[tri.z];
+                    ClosestPoint p = closest_point_triangle(positions[tid], a, b, c);
+
+                    float dist = length(p.position - positions[tid]);
+                    if (dist < udist)
+                    {
+                        udist = dist;
+                        float3 ng = normalize(cross(b - a, c - a));
+                        float3 ns = normalize(p.bary.x * mesh_vertex_normals[tri.x] +
+                                              p.bary.y * mesh_vertex_normals[tri.y] +
+                                              p.bary.z * mesh_vertex_normals[tri.z]);
+                        if (dot(ng, ns) < 0) ng = -ng;
+
+                        // use ng as normal
+                        min_pos = p.position;
+                        min_ng = ng;
+                        found = true;
+                    }
+                }
+                
+            }
+            index++;
+        }
+        else index = cur.next_index;
+        if (index < 0) break;
+    }
+
+    if (found)
+    {
+        float4 tri_plane = float4(min_ng, dot(min_ng, min_pos));
+        float d = plane(positions[tid], tri_plane);
+        if (d < min_contact)
+        {
+            min_contact = d;
+            min_contact_plane = tri_plane;
+        }
+    }
+    if (min_contact < contact_margin + collision_distance)
+    {
+        min_contact_plane.w += collision_distance;
+        contact_planes[tid] = min_contact_plane;
+    }
+    else contact_planes[tid] = float4(0, 0, 0, 0);
 }
