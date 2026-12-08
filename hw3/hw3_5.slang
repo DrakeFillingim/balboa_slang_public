@@ -91,6 +91,7 @@ void compute_main(uint2 tid: SV_DispatchThreadID,
         }
     }
     image[tid] = float4(c, 1.0);
+    //add interlocked min and max for lightest and darkest color
 }
 
 // normal needs to be set differently between triangles and spheres
