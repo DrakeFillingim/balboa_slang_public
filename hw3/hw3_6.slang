@@ -3,7 +3,7 @@ import hw3_common;
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void avg_main(uint2 tid: SV_DispatchThreadID,
+void compute_main(uint2 tid: SV_DispatchThreadID,
                   uniform float3 background,
                   uniform Camera camera,
                   StructuredBuffer<Shape> shapes,
@@ -17,12 +17,14 @@ void avg_main(uint2 tid: SV_DispatchThreadID,
                   StructuredBuffer<PointLight> lights,
                   uniform int num_lights,
                   uniform int max_depth,
-                  RWTexture2D<float4> image, RWStructuredBuffer<PixelInfo> pixels) {
+                  RWTexture2D<float4> image, RWStructuredBuffer<PixelInfo> pixels,
+                  RWStructuredBuffer<ShapeColors> shape_colors) {
     uint width, height;
     image.GetDimensions(width, height);
     if (tid.x >= width || tid.y >= height) {
         return;
     }
+    image[tid] = float4(background, 1);
     if (tid.x % 4 != 0 || tid.y % 4 != 0) {
         return;
     }
@@ -60,7 +62,7 @@ void avg_main(uint2 tid: SV_DispatchThreadID,
 
     if (!intsec.found) {
         pixels[pixelIdx].shape_id = -1;
-        pixels[pixelIdx].z = -400; //I think z is meant to be negative.. lets hope..
+        pixels[pixelIdx].z = float.maxValue; //I think z is meant to be negative.. lets hope..
         return;
     }
     
@@ -70,10 +72,11 @@ void avg_main(uint2 tid: SV_DispatchThreadID,
     float3 cur_normal = compute_normal(intsec, cur_hit, vertex_normals);
     float3 cur_ray = world_dir;
     pixels[pixelIdx].shape_id = intsec.shape_id;
-    pixels[pixelIdx].z = cur_hit.z;
+    pixels[pixelIdx].z = intsec.root;
     float3 c = float3(0);
     float3 throughput = float3(1, 1, 1);
     int reflect_num = 0; //track number of times a light been reflected
+    int reflectShapeId = -1;
     for (int i = 0; i < max_depth; i++) // for each bounce (if applicable)
     {
         float3 kr = cur_shape.Kr;
@@ -100,6 +103,9 @@ void avg_main(uint2 tid: SV_DispatchThreadID,
                 cur_shape = new_intsec.shape;
                 cur_hit = cur_hit + new_intsec.root * cur_ray;
                 cur_normal = compute_normal(new_intsec, cur_hit, vertex_normals);
+                if (reflect_num ==0) { //first shape reflection shit
+                    reflectShapeId = new_intsec.shape_id;
+                }
                 reflect_num++;
             }
         }
@@ -112,16 +118,30 @@ void avg_main(uint2 tid: SV_DispatchThreadID,
             break;
         }
     }
-    pixels[pixelIdx].reflect_num = reflect_num;
+    
     if (c.x < .1 && c.y < .1 && c.z < .1) {
         //calculate shadow color
         c = cur_shape.Kd - float3(.8);
     }
-    pixels[pixelIdx].color = float4(c, 1);
+    float4 finalColor = float4(c, 1);
+    float finalBrightness = getBrightness(finalColor);
+    int curPixelIdx = pixelIdx;
+    int shape_id = pixels[pixelIdx].shape_id;
+    
+    for (int i = 0; i < 4; i++) { //x
+        for (int j = 0; j < 4; j++) { //y
+            if (tid.x + i < width && tid.y + j < height) {
+                curPixelIdx = pixelIdx + i + (width * j); 
+                pixels[curPixelIdx].color = finalColor;
+                pixels[curPixelIdx].reflect_num = reflect_num;
+                if (reflectShapeId != -1) pixels[curPixelIdx].reflect_shape_id = reflectShapeId;
+            }
+        }
+    }
 }
 [shader("compute")]
-[numthreads(8, 8, 1)]
-void compute_main(uint2 tid: SV_DispatchThreadID,
+[numthreads(64, 1, 1)]
+void avg_main(uint3 tid: SV_DispatchThreadID,
                   uniform float3 background,
                   uniform Camera camera,
                   StructuredBuffer<Shape> shapes,
@@ -136,263 +156,272 @@ void compute_main(uint2 tid: SV_DispatchThreadID,
                   uniform int num_lights,
                   uniform int max_depth,
                   RWTexture2D<float4> image, RWStructuredBuffer<PixelInfo> pixels,
+                  RWStructuredBuffer<ShapeColors> shape_colors
                 ) {
     uint width, height;
-    Shape curShape = shapes[tid.x];
+    uint shape_id = tid.x;
+    if (shape_id >= (uint)num_shapes) return;
+    Shape curShape = shapes[shape_id];
     image.GetDimensions(width, height);
-    if (tid.x >= width || tid.y >= height) {
-        return;
+    //set variables for this shape
+    
+    //go over the entire fucking screen hell fucking yeah
+    int pixelIdxMax = width * height - 1;
+    PixelInfo cur = pixels[0];
+    PixelInfo nghbr;
+    int curId;
+    float curBrightness = getBrightness(cur.color);
+    
+    //now get thresholds for color separation
+    float4 avgColor;
+    uint numPixels = 0;
+    
+    //iterate over every pixel to check for shape pixels
+    for (int x = 0; x < width; x += 4) {
+        for (int y = 0; y < height; y += 4) {
+            curId = y * width + x;
+            cur = pixels[curId];
+            if (cur.shape_id == shape_id) {
+                //get avg value
+                if (numPixels == 0) {
+                    avgColor = cur.color;
+                    pixels[curId].darkestColor = cur.color;
+                } else {
+                    avgColor += cur.color;
+                }
+                numPixels++;
+                shape_colors[shape_id].darkest_brightness = getBrightness(shape_colors[shape_id].darkest_color);
+                curBrightness = getBrightness(cur.color);
+                if (curBrightness < shape_colors[shape_id].darkest_brightness || shape_colors[shape_id].darkest_brightness == -1) { //darkest value
+                    shape_colors[shape_id].darkest_brightness = curBrightness;
+                    shape_colors[shape_id].darkest_color = cur.color;  
+                    pixels[curId].darkestColor = cur.color;
+                    
+                }
+                if (curBrightness > shape_colors[shape_id].lightest_brightness || shape_colors[shape_id].lightest_brightness == -1) { //lightest value
+                    shape_colors[shape_id].lightest_brightness = curBrightness;
+                    shape_colors[shape_id].lightest_color = cur.color;   
+                }
+            }
+        }
     }
+    if (numPixels != 0) {
+        avgColor /= numPixels;
+    }
+    if (all(shape_colors[shape_id].darkest_color == float4(.1,.1,.1,2))) {
+         shape_colors[shape_id].darkest_color += float4(.1,.1,.1,0);
+    }
+    float avgBrightness = getBrightness(avgColor);
+    //iterate over again to get in betweens
+    float medDarkBrightness = avgBrightness; //avg of darks to get medium dark value
+    float4 medDarkColor = avgColor;
+    float medLightBrightness = avgBrightness; //avg of lights to get med light value
+    float4 medLightColor = avgColor;
+    float darkPixels = 0;
+    float lightPixels = 0;
+    for (int x = 0; x < width; x += 4) {
+        for (int y = 0; y < height; y += 4) {
+            curId = y * width + x;
+            cur = pixels[curId];
+            if (cur.shape_id == shape_id) {
+                curBrightness = getBrightness(cur.color);
+                if (curBrightness < avgBrightness) { //dark value
+                    if (darkPixels == 0) {
+                        medDarkColor = cur.color;
+                        darkPixels++;
+                    } else {
+                        medDarkColor += cur.color;
+                        darkPixels++;
+                    }
+                }
+                if (curBrightness > avgBrightness) { //light value
+                    if (lightPixels == 0) {
+                        medLightColor = cur.color;
+                        lightPixels++;
+                    } else {
+                        medLightColor += cur.color;
+                        lightPixels++;
+                    }
+                }
+            }
+        }
+    }
+    if (darkPixels > 0) {
+        medDarkColor /= darkPixels;
+    }
+    if (lightPixels > 0) {
+        medLightColor /= lightPixels;
+    }
+    shape_colors[shape_id].med_dark_color = medDarkColor;
+    shape_colors[shape_id].med_light_color = medLightColor;
+    shape_colors[shape_id].avg_color = avgColor;
+    //all done with getting shape colors :)
+    //if (all(shape_colors[shape_id].darkest_color != -1) && all(shape_colors[shape_id].darkest_color < float4(0.1,0.1,0.1,2))) {
+    //     shape_colors[shape_id].darkest_color += float4(0.1,0.1,0.1, 0);
+    // }
+}
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void paint_main(uint2 tid: SV_DispatchThreadID,
+                  uniform float3 background,
+                  uniform Camera camera,
+                  StructuredBuffer<Shape> shapes,
+                  uniform int num_shapes,
+                  StructuredBuffer<Sphere> spheres,
+                  StructuredBuffer<TriangleMesh> meshes,
+                  StructuredBuffer<float3> vertices,
+                  StructuredBuffer<float3> vertex_normals,
+                  StructuredBuffer<uint3> triangles,
+                  StructuredBuffer<BVHNode> bvh_nodes,
+                  StructuredBuffer<PointLight> lights,
+                  uniform int num_lights,
+                  uniform int max_depth,
+                  RWTexture2D<float4> image, RWStructuredBuffer<PixelInfo> pixels,
+                  StructuredBuffer<ShapeColors> shape_colors
+                ) {
+    uint width, height;
+    image.GetDimensions(width, height);
+    if (tid.x >= width || tid.y >= height) return;
     if (tid.x % 4 != 0 || tid.y % 4 != 0) {
         return;
     }
-    //go over the entire fucking screen hell fucking yeah
-    int pixelIdx = tid.y * width + tid.x;
-    int pixelIdxMax = width * height - 1;
-    float4 avgColor = pixels[pixelIdx].color;
-    float4 outputColor = pixels[pixelIdx].color;
-    PixelInfo cur = pixels[pixelIdx];
-    PixelInfo nghbr;
-    int curId;
-    float4 lightestColor = cur.color;
-    float4 darkestColor = cur.color;
-    float lightestBrightness = getBrightness(cur.color);
-    float darkestBrightness = getBrightness(cur.color);
-    float curBrightness = getBrightness(cur.color);
-    if(cur.reflect_num > 0) {
-        outputColor = float4(0,0,1,1);
-        if (cur.shape_id != -1) {
-        int objPixels = 1; //number of pixels belonging to this object
-            outputColor = float4(0,0,1,1);
-        for (int x = 0; x < width; x += 4) {
-            for (int y = 0; y < height; y += 4) {
-                curId = y * width + x;
-                nghbr = pixels[curId];
-                outputColor = float4(0,0,1,1);
-                if (tid.x == x && tid.y == y) continue;
-                if (nghbr.shape_id == cur.shape_id) {
-                    avgColor += nghbr.color;
-                    objPixels += 1;
-                    curBrightness = getBrightness(nghbr.color);
-                    if (curBrightness < darkestBrightness) {
-                        darkestBrightness = curBrightness;
-                        darkestColor = nghbr.color;
-                    }
-                    if (curBrightness > lightestBrightness) {
-                        lightestBrightness = curBrightness;
-                        lightestColor = nghbr.color;
-                    }
-                }
-            }
-        }
-        if (objPixels > 0) {
-            avgColor /= objPixels;
-        }
-        float avgBrightness = getBrightness(avgColor);
-        //now get thresholds for color separation
-        float medDarkBrightness = avgBrightness; //avg of darks to get medium dark value
-        float4 medDarkColor = avgColor;
-        float medLightBrightness = avgBrightness; //avg of lights to get med light value
-        float4 medLightColor = avgColor;
-        float darkPixels = 0;
-        float lightPixels = 0;
-        
-        for (int x = 0; x < width; x += 4) {
-            for (int y = 0; y < height; y += 4) {
-                curId = y * width + x;
-                nghbr = pixels[curId];
-                if (nghbr.shape_id == cur.shape_id) {
-                    curBrightness = getBrightness(nghbr.color);
-                    if (curBrightness < avgBrightness) { //dark value
-                        if (darkPixels == 0) {
-                            medDarkColor = nghbr.color;
-                            darkPixels++;
-                        } else {
-                            medDarkColor += nghbr.color;
-                            darkPixels++;
-                        }
-                    }
-                    if (curBrightness > avgBrightness) {
-                        if (lightPixels == 0) {
-                            medLightColor = nghbr.color;
-                            lightPixels++;
-                        } else {
-                            medLightColor += nghbr.color;
-                            lightPixels++;
-                        }
-                    }
-                }
-            }
-        }
-        if (darkPixels > 0) {
-            medDarkColor /= darkPixels;
-        }
-        if (lightPixels > 0) {
-            medLightColor /= lightPixels;
-        }
-        medDarkBrightness = getBrightness(medDarkColor);
-        medLightBrightness = getBrightness(medLightColor);
-        //now sort the pixel into a category
-        float4 c = cur.color;
-        float b = getBrightness(c);
-        float t = (b - darkestBrightness) / (lightestBrightness - darkestBrightness);
-        t *= 4;
-        t = round(t);
-        //0 = darkest, 4 = lightest
-        if (t == 0) {
-            outputColor = darkestColor;
-        } else if (t == 1) {
-            outputColor = medDarkColor;
-        } else if (t == 2) {
-            outputColor = avgColor;
-        } else if (t == 3) {
-            outputColor = medLightColor;
-        } else if (t == 4) {
-            outputColor = lightestColor;
-        }
-        }
-    } else {
+    //set our pixels
+    uint pixelIdx = tid.y * width + tid.x;
+    uint pixelIdxMax = width * height - 1;
 
-        if (cur.shape_id != -1) {
-            int objPixels = 1; //number of pixels belonging to this object
-            for (int x = 0; x < width; x += 4) {
-                for (int y = 0; y < height; y += 4) {
-                    curId = y * width + x;
-                    nghbr = pixels[curId];
-                    if (tid.x == x && tid.y == y) continue;
-                    if (nghbr.reflect_num != 0) continue;
-                    if (nghbr.shape_id == cur.shape_id) {
-                        avgColor += nghbr.color;
-                        objPixels += 1;
-                        curBrightness = getBrightness(nghbr.color);
-                        if (curBrightness < darkestBrightness) {
-                            darkestBrightness = curBrightness;
-                            darkestColor = nghbr.color;
-                        }
-                        if (curBrightness > lightestBrightness) {
-                            lightestBrightness = curBrightness;
-                            lightestColor = nghbr.color;
-                        }
-                    }
-                }
+    PixelInfo cur = pixels[pixelIdx];
+    float4 outputColor = cur.color;
+    if (cur.shape_id != -1) {
+        ShapeColors shapeColor = shape_colors[cur.shape_id];
+        float medDarkBrightness = getBrightness(shapeColor.med_dark_color);
+        float medLightBrightness = getBrightness(shapeColor.med_light_color);
+        float darkestBrightness = getBrightness(shapeColor.darkest_color);
+        float lightestBrightness = getBrightness(shapeColor.lightest_color);
+        
+        if (cur.reflect_num > 0) { //reflective pixel
+            //now sort the pixel into a category
+            float4 c = cur.color;
+            float b = getBrightness(c);
+            ShapeColors reflectShapeColor = shape_colors[cur.reflect_shape_id];
+            float reflectDarkestBrightness = getBrightness(reflectShapeColor.darkest_color);
+            float reflectLightestBrightness = getBrightness(reflectShapeColor.lightest_color);
+            float t = (b - reflectDarkestBrightness) / (reflectLightestBrightness - reflectDarkestBrightness);
+            t *= 4;
+            t = round(t);
+            //0 = darkest, 4 = lightest
+            if (t == 0) {
+                outputColor = reflectShapeColor.darkest_color * 0.6 + shapeColor.darkest_color * 0.4;
+            } else if (t == 1) {
+                outputColor = reflectShapeColor.med_dark_color * 0.6 + shapeColor.med_dark_color * 0.4;
+            } else if (t == 2) {
+                outputColor = reflectShapeColor.avg_color * 0.6 + shapeColor.avg_color * 0.4;
+            } else if (t == 3) {
+                outputColor = reflectShapeColor.med_light_color * 0.6 + shapeColor.med_light_color * 0.4;
+            } else {
+                outputColor = reflectShapeColor.lightest_color * 0.6 + shapeColor.lightest_color * 0.4;
             }
-            if (objPixels > 0) {
-                avgColor /= objPixels;
+            if (cur.reflect_shape_id == -1) {
+                outputColor = float4(0,0,1,1);
             }
-            float avgBrightness = getBrightness(avgColor);
+        } else { //non reflective pixel
             //now get thresholds for color separation
-            float medDarkBrightness = avgBrightness; //avg of darks to get medium dark value
-            float4 medDarkColor = avgColor;
-            float medLightBrightness = avgBrightness; //avg of lights to get med light value
-            float4 medLightColor = avgColor;
-            float darkPixels = 0;
-            float lightPixels = 0;
-            
-            for (int x = 0; x < width; x += 4) {
-                for (int y = 0; y < height; y += 4) {
-                    curId = y * width + x;
-                    nghbr = pixels[curId];
-                    if (nghbr.shape_id == cur.shape_id) {
-                        curBrightness = getBrightness(nghbr.color);
-                        if (curBrightness < avgBrightness) { //dark value
-                            if (darkPixels == 0) {
-                                medDarkColor = nghbr.color;
-                                darkPixels++;
-                            } else {
-                                medDarkColor += nghbr.color;
-                                darkPixels++;
-                            }
-                        }
-                        if (curBrightness > avgBrightness) {
-                            if (lightPixels == 0) {
-                                medLightColor = nghbr.color;
-                                lightPixels++;
-                            } else {
-                                medLightColor += nghbr.color;
-                                lightPixels++;
-                            }
-                        }
-                    }
-                }
-            }
-            if (darkPixels > 0) {
-                medDarkColor /= darkPixels;
-            }
-            if (lightPixels > 0) {
-                medLightColor /= lightPixels;
-            }
-            medDarkBrightness = getBrightness(medDarkColor);
-            medLightBrightness = getBrightness(medLightColor);
             //now sort the pixel into a category
             float4 c = cur.color;
             float b = getBrightness(c);
             float t = (b - darkestBrightness) / (lightestBrightness - darkestBrightness);
-            t *= 9;
+            t *= 10;
             t = round(t);
             //0 = darkest, 1 = dither, 2 = med dark, etc. 7 = lightest
-            if (t == 0) {
-                outputColor = darkestColor;
-            } else if (t == 1) { 
-                if ((tid.x % 8 == 0) && (tid.y % 8 == 0)) outputColor = medDarkColor;
-                else outputColor = darkestColor;
-            } else if (t == 2) {
-                if (tid.x % 16 ==0 && tid.y % 16 == 0) outputColor = darkestColor;
-                else outputColor = medDarkColor;
-            } else if (t == 3) {
-                outputColor = medDarkColor;
-            } else if (t == 4) {
-                if ((tid.x + tid.y) % 8 == 0) outputColor = medDarkColor;
-                else outputColor = avgColor;
-            } else if (t == 5) {
-                if (tid.x % 16 ==0 && tid.y % 16 == 0) outputColor = medDarkColor;
-                else outputColor = avgColor;
-            } else if (t == 6) {
-                outputColor = avgColor;
-            } else if (t == 7) {
-                outputColor = medLightColor;
-            } else if (t == 8) {
-                outputColor = medLightColor;
-            } else if (t == 9) {
-                outputColor = lightestColor;
+            if (t == 0) {//darkest
+                outputColor = shapeColor.darkest_color;
+            } else if (t == 1) {//dither dark and medo
+                if ((tid.x + tid.y) % 8 == 0) {
+                    outputColor = shapeColor.darkest_color;
+                } else {
+                    outputColor = shapeColor.med_dark_color;
+                }
+            } else if (t  == 2) {//dither 2 dark and med
+                if (tid.x % 8 == 0 && tid.y % 8 == 0) {
+                        outputColor = shapeColor.darkest_color;
+                } else {
+                    outputColor = shapeColor.med_dark_color;
+                }
+            } else if(t  == 3) {//med color
+                outputColor = shapeColor.med_dark_color;
+            } else if (t == 4) { //dither 4 med to avg
+                if (tid.x % 16 == 0 && tid.y % 16 ==0) {
+                    outputColor = shapeColor.med_dark_color;
+                } else {
+                    outputColor = shapeColor.avg_color;
+                }
+            } else if (t == 5)  {//avg
+                outputColor = shapeColor.avg_color;
+            } else if (t == 6)  {//avg
+                outputColor = shapeColor.avg_color;
+            } else if (t == 7) {//avg
+                outputColor = shapeColor.avg_color;
+            } else if (t == 8) {//med light
+                outputColor = shapeColor.med_light_color;
+            } else if (t == 9) {//med light
+                outputColor = shapeColor.lightest_color;
+            } else if (t == 10) { //lightest
+                outputColor = shapeColor.lightest_color;
+                //outputColor = float4(0, 1, 0, 1);
             }
+            //outputColor = float4(0, 0, 1, 1);
+        
             
-
-
         }
+        
+    }
+    PixelInfo nghbr;
+    ShapeColors nghbrShape;
+    if (all(cur.darkestColor < float4(0.1,0.1,0.1,2))) {
+        pixels[pixelIdx].darkestColor += float4(.1, 0.2, 0.1, 0);
     }
     if (tid.x + 4 < width) {
             nghbr = pixels[pixelIdx + 4];
-            if (nghbr.shape_id != cur.shape_id && nghbr.z > cur.z) { //obj is different and closer
-                outputColor = nghbr.color - float4(.2, 0.3,0.2, 0);
-                //outputColor = float4(0, 0, 1, 1);
+            if (nghbr.shape_id != cur.shape_id && nghbr.z < cur.z) { //obj is different and closer
+                nghbrShape = shape_colors[nghbr.shape_id];
+                outputColor = nghbrShape.darkest_color;
+                //outputColor = nghbr.color / 2;
+                //outputColor = nghbr.darkestColor;
             }
     }
-    if (tid.x - 4 >= 0) {
+    if (tid.x - 4 >= 0 && tid.x - 4 < width) {
             nghbr = pixels[pixelIdx - 4];
-            if (nghbr.shape_id != cur.shape_id && nghbr.z > cur.z) { //obj is different and closer
-                outputColor = nghbr.color - float4(.2, 0.3,0.2, 0);
+            if (nghbr.shape_id != cur.shape_id && nghbr.z < cur.z) { //obj is different and closer
+                nghbrShape = shape_colors[nghbr.shape_id];
+                outputColor = nghbrShape.darkest_color;
+                //outputColor = nghbr.color / 2;
                 //outputColor = float4(0, 0, 1, 1);
             }
     }
     if (tid.y + 4 < height) {
         nghbr = pixels[pixelIdx + width * 4];
-        if (nghbr.shape_id != cur.shape_id && nghbr.z > cur.z) { //obj is different and closer
-            outputColor = nghbr.color - float4(.2, 0.3,0.2, 0);
+        if (nghbr.shape_id != cur.shape_id && nghbr.z < cur.z) { //obj is different and closer
+            nghbrShape = shape_colors[nghbr.shape_id];
+            outputColor = nghbrShape.darkest_color;
             //outputColor = float4(0, 0, 1, 1);
         }
     }
-    if (tid.y - 4 >= 0) {
+    if (tid.y - 4 >= 0 && tid.y - 4 < height) { //uint will wrap around
         nghbr = pixels[pixelIdx - width * 4];
-        if (nghbr.shape_id != cur.shape_id && nghbr.z > cur.z) { //obj is different and closer
-            outputColor = nghbr.color - float4(0.2, 0.3,0.2, 0);
+        if (nghbr.shape_id != cur.shape_id && nghbr.z < cur.z) { //obj is different and closer
+            nghbrShape = shape_colors[nghbr.shape_id];
+            outputColor = nghbrShape.darkest_color;
+            //outputColor = nghbr.color / 2;
             //outputColor = float4(0, 0, 1, 1);
         }
     }
+
     
-     
+    if (all(outputColor < float4(0.1, 0.1, 0.1, 2))) {
+      
+        outputColor += float4(0.1, 0.1, 0.1, 0);
+    }
+    
     //outlines, check all 4 sides
-    
-    
     //paint color
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
@@ -401,7 +430,7 @@ void compute_main(uint2 tid: SV_DispatchThreadID,
             }
         }
     }
-    
+
 }
 float getBrightness(float4 color) {
     float brightness = color.x + color.y + color.z;
@@ -409,16 +438,36 @@ float getBrightness(float4 color) {
     return brightness;
 }
 struct PixelInfo {
-    Shape shape; //what shape it is
     float4 color; //what color it is
     int shape_id; //for checking if a pixel belongs to the same shape, -1 for no shape
     int reflect_num; //for checking how many times it's been reflected
-    float z; //the z value of the object being shaded
-    float4 lightestColor; //lightest and darkest values of the object
-    float4 darkestColor;
-    __init(int _shape_id) {
+    int reflect_shape_id; //check what the first object reflected is
+    float z; //the z value of the object being shaded 
+    float4 darkestColor; //darkest value of the object
+    __init(int _shape_id, int _reflect_shape_id) {
         shape_id = _shape_id;
+        reflect_shape_id = _reflect_shape_id;
     }
+}
+struct ShapeColors {
+    Shape shape; //what shape is it
+    float4 avg_color;
+    float4 darkest_color;
+    float4 med_dark_color;
+    float4 med_light_color;
+    float4 lightest_color;
+    int shape_id;
+    uint num_pixels;
+    float darkest_brightness;
+    float lightest_brightness;
+
+    __init(float4 _avg_color, float _darkest_brightness, float _lightest_brightness, uint _num_pixels) {
+        avg_color = _avg_color;
+        darkest_brightness = _darkest_brightness;
+        lightest_brightness = _lightest_brightness;
+        num_pixels = _num_pixels;
+    }
+
 }
 // normal needs to be set differently between triangles and spheres
 // find the normal in object space then transform it into world

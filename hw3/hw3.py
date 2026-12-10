@@ -245,22 +245,29 @@ def hw3_6(args):
     slang_device = spy.create_device()
     compute_shader = device.load_compute_shader(slang_device, 'hw3/hw3_6.slang', 'compute_main')
     avg_shader = device.load_compute_shader(slang_device, 'hw3/hw3_6.slang', 'avg_main')
+    paint_shader = device.load_compute_shader(slang_device, 'hw3/hw3_6.slang', 'paint_main')
     img = buffer.create_texture_2d(slang_device, args.width, args.height)
-    
+
+    # lightest/darkest color buffers
+   
+
 
     # bindings, scene, shapes = hw3_scene.upload_scene(
     #     args.scene, compute_shader.module, slang_device, use_bvh=True)
 
     bindings, scene, shapes = hw3_scene.upload_scene(
-            args.scene, avg_shader.module, slang_device, use_bvh=True)
-    pixel_data = [{'shape_id': -1}
+            args.scene, paint_shader.module, slang_device, use_bvh=True)
+    pixel_data = [{'shape_id': -1, 'reflect_shape_id': -1}
                   for _ in range(args.width * args.height)]
+    unsetColor = [-1, -1, -1, -1]
+    shape_colors = [{'avg_color': unsetColor, 'darkest_brightness': -1, 'lightest_brightness': -1, 'num_pixels': 0}
+                    for _ in range(len(shapes))]
+    
     # claude lines                                                                                                                                                                                           ...
     bindings['pixels'] = buffer.create_structured_buffer(slang_device, compute_shader.module.PixelInfo, pixel_data)
-    bindings['img_width'] = args.width
+    bindings['shape_colors'] = buffer.create_structured_buffer(slang_device, compute_shader.module.ShapeColors, shape_colors)
 
-                  
-    
+
     def update_scene(t,
                      bindings,
                      scene,
@@ -291,19 +298,26 @@ def hw3_6(args):
             # update_scene(t, bindings, scene, shapes,
             #              avg_shader.module, slang_device)
             update_scene(t, bindings, scene, shapes,
-                         compute_shader.module, slang_device)
+                         paint_shader.module, slang_device)
         return bindings
 
     def render(command_encoder, bindings, img):
-        avg_shader.kernel.dispatch(
+        compute_shader.kernel.dispatch(
             thread_count=[args.width, args.height, 1],
             command_encoder=command_encoder,
             image=img,
             **bindings,
         )
         command_encoder.global_barrier()
-        compute_shader.kernel.dispatch(
+        avg_shader.kernel.dispatch(
             thread_count=[len(shapes), 1, 1],
+            command_encoder=command_encoder,
+            image=img,
+            **bindings,
+        )
+        command_encoder.global_barrier()
+        paint_shader.kernel.dispatch(
+            thread_count=[args.width, args.height, 1],
             command_encoder=command_encoder,
             image=img,
             **bindings,
