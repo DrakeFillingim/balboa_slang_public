@@ -370,6 +370,7 @@ def hw4_6(args):
     row_ptr, neighbors, neighbor_rest = build_csr(
         num_particles, scene['constraint_edges'], scene['rest_lengths'])
 
+    print(scene["positions"])
     old_positions = buffer.structured_typed_buffer_from_numpy(
         app.device, scene['positions'].copy(), 'float3')
     scratch_positions = buffer.structured_typed_buffer_from_numpy(
